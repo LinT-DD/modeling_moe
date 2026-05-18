@@ -1,0 +1,64 @@
+# moe_infra
+
+This directory contains the MoE-infra patch files extracted from the local Megatron-LM tree.
+
+## Contents
+
+- `megatron/core/transformer/moe/expert_replica_routing.py`: expert replica planner; `none`, `load_only`, and `comm_load` planning.
+- `megatron/core/transformer/moe/moe_layer.py`: MoE integration and replica synchronization hooks.
+- `megatron/core/transformer/moe/token_dispatcher.py`: all-to-all dispatcher changes and optional rank-level dedup dispatch.
+- `megatron/core/transformer/moe/rank_dedup.py`: token-rank dedup helper for dispatch/combine.
+- `megatron/core/transformer/transformer_config.py`: config fields for GPU router, expert replication, and dedup dispatch.
+- `megatron/training/arguments.py`: CLI flags.
+- `megatron/core/distributed/finalize_model_grads.py`: replica gradient sync hook.
+- `megatron/training/training.py`: replica parameter sync after optimizer step.
+- `examples/glm-4.7-flash/`: GLM test scripts and logs directory.
+
+## Apply To Another Megatron-LM Tree
+
+From this `moe_infra` directory, copy files into the target Megatron-LM checkout:
+
+```bash
+TARGET=/path/to/Megatron-LM
+cp -r megatron "$TARGET"/
+cp -r examples/glm-4.7-flash "$TARGET/examples"/
+cp -r tools "$TARGET"/ 2>/dev/null || true
+```
+
+Then verify:
+
+```bash
+cd "$TARGET"
+python -m py_compile \
+  megatron/core/transformer/moe/expert_replica_routing.py \
+  megatron/core/transformer/moe/moe_layer.py \
+  megatron/core/transformer/moe/token_dispatcher.py \
+  megatron/core/transformer/moe/rank_dedup.py \
+  megatron/core/transformer/transformer_config.py \
+  megatron/training/arguments.py \
+  megatron/core/distributed/finalize_model_grads.py \
+  megatron/training/training.py
+```
+
+## Real Dedup Dispatch
+
+Use `--enable-rank-dedup-dispatch` together with `--enable-gpu-router` to reduce real all-to-all hidden-state payload from token-expert copies to token-rank copies.
+
+The supported path is currently:
+
+- `--moe-token-dispatcher-type alltoall`
+- `--tensor-model-parallel-size 1`
+- `--expert-tensor-parallel-size 1`
+- `--no-moe-permute-fusion` or default non-fused permute
+- no `drop_and_pad`
+- no shared expert overlap
+
+The GLM test scripts `test_2_load_only.sh` and `test_3_comm_load.sh` enable this flag by default.
+
+Check logs for:
+
+```text
+DD runtime_dedup dispatch_payload token_expert=... token_rank=...
+```
+
+`token_rank < token_expert` means the real dispatch/combine payload was deduplicated.
