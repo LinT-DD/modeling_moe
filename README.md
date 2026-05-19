@@ -1,3 +1,5 @@
+这是一份干净的代码 
+
 # moe_infra
 
 This directory contains the MoE-infra patch files extracted from the local Megatron-LM tree.
