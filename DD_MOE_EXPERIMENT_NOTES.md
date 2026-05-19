@@ -1,3 +1,5 @@
+#加了dedup
+#时间变长了，没有fused kernel
 # DD MoE Experiment Notes
 
 ## Purpose
