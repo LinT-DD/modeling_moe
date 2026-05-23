@@ -1,9 +1,9 @@
 #!/bin/bash
 # ==============================================================================
-# GLM-4.7-Flash - Experiment 1: Baseline (No Optimization)
+# GLM-4.7-Flash - Experiment 1: Expert Replication Only
 # ==============================================================================
-# 启用专家复制但禁用GPU router优化
-# 用于与优化方案进行公平对比
+# 启用专家复制但禁用GPU router优化和rank dedup
+# 用于隔离专家复制本身的收益/开销
 # ==============================================================================
 
 set -euo pipefail
@@ -14,9 +14,9 @@ cd "${REPO_ROOT}"
 
 source /opt/conda/bin/activate megatron 2>/dev/null || echo "Using system Python"
 
-echo "========== GLM-4.7-Flash: Baseline (50 iterations) =========="
+echo "========== GLM-4.7-Flash: Expert Replication Only (50 iterations) =========="
 
-OUTPUT_PATH="${OUTPUT_PATH:-${REPO_ROOT}/output/glm47_baseline}"
+OUTPUT_PATH="${OUTPUT_PATH:-${REPO_ROOT}/output/glm47_replication_only}"
 LOG_DIR="${LOG_DIR:-${SCRIPT_DIR}/log}"
 mkdir -p "${OUTPUT_PATH}" "${LOG_DIR}"
 
@@ -139,6 +139,6 @@ TRAINING_ARGS="
 
 export PYTHONPATH="${REPO_ROOT}:${PYTHONPATH}"
 
-torchrun ${DISTRIBUTED_ARGS} pretrain_gpt.py ${MODEL_ARGS} ${TRAINING_ARGS} 2>&1 | tee "${LOG_DIR}/log_1_baseline_50iter.log"
+torchrun ${DISTRIBUTED_ARGS} pretrain_gpt.py ${MODEL_ARGS} ${TRAINING_ARGS} 2>&1 | tee "${LOG_DIR}/log_1_replication_only_50iter.log"
 
-echo "Experiment 1 (Baseline) completed!"
+echo "Experiment 1 (Expert Replication Only) completed!"

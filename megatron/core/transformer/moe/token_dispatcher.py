@@ -690,7 +690,42 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
                 rank_routing_map=rank_routing_map,
                 rank_local_routing_map=rank_local_routing_map,
                 output_splits=None,  # filled in after all_gather completes
+                max_rank_experts=self.config.moe_router_topk,
+                collect_stats=False,
             )
+            # BF16 duplicate restore falls back to index_add_, which is very slow on the current
+            # path. If rank-dedup does not collapse every token to at most one rank, use the
+            # standard expert-level dispatcher instead of taking a pathological slow path.
+            if (
+                hidden_states.dtype == torch.bfloat16
+                and self.rank_dedup_plan.rank_permuted_token_indices.numel() > hidden_states.size(0)
+            ):
+                all_gather_handle.wait()
+                self._reset_rank_dedup_state()
+                if self.config.moe_router_padding_for_quantization:
+                    pad_multiple = get_align_size_for_quantization(self.config)
+                    if is_experimental_enabled() and self.config.moe_permute_fusion:
+                        self.routing_map = fused_pad_routing_map(self.routing_map, pad_multiple)
+                    else:
+                        self.routing_map = pad_routing_map(self.routing_map, pad_multiple)
+                self.tokens_per_expert = self.preprocess(self.routing_map)
+                self.tokens_per_expert = self._maybe_dtoh_and_synchronize(
+                    "before_permutation_1", self.tokens_per_expert
+                )
+                self.hidden_shape_before_permute = hidden_states.shape
+                (
+                    permutated_local_input_tokens,
+                    permuted_probs,
+                    self.reversed_local_input_permutation_mapping,
+                ) = permute(
+                    hidden_states,
+                    self.routing_map,
+                    probs=probs,
+                    num_out_tokens=self.num_out_tokens,
+                    fused=self.config.moe_permute_fusion,
+                    drop_and_pad=self.drop_and_pad,
+                )
+                return permutated_local_input_tokens, permuted_probs
             self.input_splits = self.rank_dedup_plan.input_splits
 
             all_gather_handle.wait()
@@ -699,8 +734,6 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             self.rank_dedup_plan.output_splits = self.output_splits
             self.output_splits_tp = None
             self.input_splits = self.rank_dedup_plan.input_splits
-            self.rank_dedup_input_tokens = self.rank_dedup_plan.input_token_expert_count
-            self.rank_dedup_output_tokens = self.rank_dedup_plan.output_token_rank_count
 
             # DD: async D2H transfer of split sizes — overlaps with the GPU permutation below.
             # The CPU copies are consumed later in token_dispatch / token_combine for alltoall.
@@ -779,27 +812,47 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             permuted_local_maps, permuted_local_rank_probs = permuted_probs
             output_split_sizes = self._dedup_output_splits_cpu
             input_split_sizes = self._dedup_input_splits_cpu
-            global_input_tokens = all_to_all(
-                self.ep_group,
-                permutated_local_input_tokens,
-                output_split_sizes,
-                input_split_sizes,
-            )
-            # Merge maps and probs into one alltoall to reduce latency overhead.
-            # Cast uint8 maps to probs dtype, concatenate along dim 1, single alltoall, then split.
-            nle = self.num_local_experts
-            combined_metadata = torch.cat(
-                [permuted_local_maps.to(permuted_local_rank_probs.dtype), permuted_local_rank_probs],
-                dim=1,
-            )
-            global_combined = all_to_all(
-                self.ep_group,
-                combined_metadata,
-                output_split_sizes,
-                input_split_sizes,
-            )
-            global_local_maps = global_combined[:, :nle].to(torch.bool)
-            global_rank_probs = global_combined[:, nle:]
+            num_slots = permuted_local_maps.size(1)
+            hidden_size = permutated_local_input_tokens.size(1)
+            if permuted_local_rank_probs.dtype == permutated_local_input_tokens.dtype:
+                # Fuse hidden payload and rank-dedup metadata into one all-to-all only when this
+                # preserves probability dtype. Expert indices are small integers and exact in bf16.
+                combined_payload = torch.cat(
+                    [
+                        permutated_local_input_tokens,
+                        permuted_local_maps.to(permutated_local_input_tokens.dtype),
+                        permuted_local_rank_probs,
+                    ],
+                    dim=1,
+                )
+                global_combined = all_to_all(
+                    self.ep_group,
+                    combined_payload,
+                    output_split_sizes,
+                    input_split_sizes,
+                )
+                global_input_tokens = global_combined[:, :hidden_size]
+                global_local_maps = global_combined[:, hidden_size : hidden_size + num_slots].to(torch.bool)
+                global_rank_probs = global_combined[:, hidden_size + num_slots :]
+            else:
+                global_input_tokens = all_to_all(
+                    self.ep_group,
+                    permutated_local_input_tokens,
+                    output_split_sizes,
+                    input_split_sizes,
+                )
+                combined_metadata = torch.cat(
+                    [permuted_local_maps.to(permuted_local_rank_probs.dtype), permuted_local_rank_probs],
+                    dim=1,
+                )
+                global_combined = all_to_all(
+                    self.ep_group,
+                    combined_metadata,
+                    output_split_sizes,
+                    input_split_sizes,
+                )
+                global_local_maps = global_combined[:, :num_slots].to(torch.bool)
+                global_rank_probs = global_combined[:, num_slots:]
             return global_input_tokens, (global_local_maps, global_rank_probs)
 
         # Perform expert parallel AlltoAll communication

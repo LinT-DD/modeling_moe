@@ -159,6 +159,13 @@ DD layer=1 planned_logical_expert_loads=[(0, 5), (1, 7), ...]
 DD summary layer=1 calls=1 avg_baseline_comm=32.000 avg_planned_comm=32.000 avg_baseline_load=64.000 avg_planned_load=32.000
 ```
 
+## GLM-4.7-Flash 8-GPU Result Snapshot
+
+| Experiment | Time | Notes |
+| --- | --- | --- |
+| `test2` (`load_only`) | `~354-371ms` | Baseline |
+| `test3` (`comm_load`) | `~365-381ms` | 3-5% slower |
+
 ## Validated Smoke Test
 
 Validated locally with:

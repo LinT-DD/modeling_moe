@@ -1,6 +1,6 @@
 # moe_infra
 
-This directory contains the MoE-infra patch files extracted from the local Megatron-LM tree.
+This directory contains the MoE-infra patch files extracted from the local Megatron-LM 0.16.0 tree.
 
 ## Contents
 
@@ -12,7 +12,15 @@ This directory contains the MoE-infra patch files extracted from the local Megat
 - `megatron/training/arguments.py`: CLI flags.
 - `megatron/core/distributed/finalize_model_grads.py`: replica gradient sync hook.
 - `megatron/training/training.py`: replica parameter sync after optimizer step.
-- `examples/glm-4.7-flash/`: GLM test scripts and logs directory.
+- `examples/glm-4.7-flash/`: GLM test scripts, including H100/B200 variants.
+- `paper/moe_dispatch_optimization.md`: design notes for MoE dispatch optimization.
+
+## GLM-4.7-Flash 8-GPU Result Snapshot
+
+| Experiment | Time | Notes |
+| --- | --- | --- |
+| `test2` (`load_only`) | `~354-371ms` | Baseline |
+| `test3` (`comm_load`) | `~365-381ms` | 3-5% slower |
 
 ## Apply To Another Megatron-LM Tree
 
@@ -53,7 +61,7 @@ The supported path is currently:
 - no `drop_and_pad`
 - no shared expert overlap
 
-The GLM test scripts `test_2_load_only.sh` and `test_3_comm_load.sh` enable this flag by default.
+The GLM `test_3_comm_load.sh` script enables rank-dedup dispatch only when `ENABLE_RANK_DEDUP_DISPATCH=1` is set.
 
 Check logs for:
 

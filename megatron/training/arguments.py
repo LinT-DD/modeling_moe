@@ -1029,6 +1029,8 @@ def validate_args(args, defaults={}):
         placed_num_experts = args.num_experts * max(1, args.expert_replication_factor)
         assert placed_num_experts % args.expert_model_parallel_size == 0, \
             "Number of placed experts should be a multiple of expert model parallel_size."
+    assert args.gpu_router_log_interval >= 0, "gpu_router_log_interval must be non-negative"
+
     # MoE router check
     if isinstance(args.moe_router_load_balancing_type, list) and len(args.moe_router_load_balancing_type) == 1:
         args.moe_router_load_balancing_type = args.moe_router_load_balancing_type[0]
@@ -2748,6 +2750,8 @@ def _add_moe_args(parser):
                         help='DD experimental option: calibrated dispatch volume coefficient.')
     add_unique_argument('--comp-coeff', type=float, default=1.0,
                         help='DD experimental option: calibrated compute coefficient.')
+    add_unique_argument('--gpu-router-log-interval', type=int, default=1,
+                        help='DD experimental option: log planner/dedup stats every N calls per layer. 0 disables logs.')
     return parser
 
 def _add_mla_args(parser):

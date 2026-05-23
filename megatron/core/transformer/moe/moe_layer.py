@@ -354,7 +354,6 @@ class MoELayer(BaseMoELayer):
                 logical_num_local_experts=self.num_local_experts,
                 hidden_shape=hidden_states.shape,
                 hidden_dtype_size=hidden_states.element_size(),
-                ep_group=self.ep_group,
             )
         hidden_states, probs = self.token_dispatcher.dispatch_preprocess(
             hidden_states, routing_map, probs

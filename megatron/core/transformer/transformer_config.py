@@ -753,6 +753,9 @@ class TransformerConfig(ModelParallelConfig):
     comp_coeff: float = 1.0
     """DD experimental setting: calibrated compute coefficient used in planner proxy."""
 
+    gpu_router_log_interval: int = 1
+    """DD experimental setting: log planner/dedup stats every N calls per layer. 0 disables logs."""
+
     ##################
     # Context Parallel
     ##################

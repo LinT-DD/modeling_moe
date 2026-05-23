@@ -7,20 +7,29 @@
 # 使用校准后的Alpha-Beta参数
 # ==============================================================================
 
-set -e
-cd /ossfs/workspace/muwu/Megatron-LM-core_v0.16.0
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+cd "${REPO_ROOT}"
 
 source /opt/conda/bin/activate megatron 2>/dev/null || echo "Using system Python"
 
 echo "========== GLM-4.7-Flash: Comm + Load (50 iterations) =========="
 
-OUTPUT_PATH="/ossfs/workspace/muwu/output/glm47_comm_load"
-mkdir -p ${OUTPUT_PATH}
+OUTPUT_PATH="${OUTPUT_PATH:-${REPO_ROOT}/output/glm47_comm_load}"
+LOG_DIR="${LOG_DIR:-${SCRIPT_DIR}/log}"
+mkdir -p "${OUTPUT_PATH}" "${LOG_DIR}"
 
-NNODES=1
-NPUS_PER_NODE=8
-MASTER_ADDR=localhost
-MASTER_PORT=29512
+NNODES=${NNODES:-1}
+NPUS_PER_NODE=${NPUS_PER_NODE:-8}
+MASTER_ADDR=${MASTER_ADDR:-localhost}
+MASTER_PORT=${MASTER_PORT:-29512}
+ENABLE_RANK_DEDUP_DISPATCH=${ENABLE_RANK_DEDUP_DISPATCH:-0}
+if [[ "${ENABLE_RANK_DEDUP_DISPATCH}" != "0" && "${ENABLE_RANK_DEDUP_DISPATCH}" != "1" ]]; then
+    echo "ENABLE_RANK_DEDUP_DISPATCH must be 0 or 1, got: ${ENABLE_RANK_DEDUP_DISPATCH}" >&2
+    exit 1
+fi
 
 DISTRIBUTED_ARGS="
     --nproc_per_node=${NPUS_PER_NODE}
@@ -132,13 +141,25 @@ TRAINING_ARGS="
     --enable-gpu-router
     --expert-replication-factor 2
     --gpu-router-mode comm_load
-    --dispatch-alpha 10.0
-    --dispatch-beta 0.001
-    --comp-coeff 0.00137
+    --dispatch-alpha 0.0
+    --dispatch-beta 0.0
+    --comp-coeff 1.0
 "
 
-export PYTHONPATH=/ossfs/workspace/muwu/Megatron-LM-core_v0.16.0:${PYTHONPATH}
+DEDUP_LOG_SUFFIX="no_dedup"
+if [[ "${ENABLE_RANK_DEDUP_DISPATCH}" == "1" ]]; then
+    TRAINING_ARGS+=" --enable-rank-dedup-dispatch"
+    DEDUP_LOG_SUFFIX="dedup"
+fi
 
-torchrun ${DISTRIBUTED_ARGS} pretrain_gpt.py ${MODEL_ARGS} ${TRAINING_ARGS} 2>&1 | tee /ossfs/workspace/muwu/Megatron-LM-core_v0.16.0/examples/glm-4.7-flash/log_3_comm_load_50iter.log
+export PYTHONPATH="${REPO_ROOT}:${PYTHONPATH}"
+
+echo "REPO_ROOT=${REPO_ROOT}"
+echo "ENABLE_RANK_DEDUP_DISPATCH=${ENABLE_RANK_DEDUP_DISPATCH}"
+echo "GPU_ROUTER_MODE=comm_load"
+echo "EXPERT_REPLICATION_FACTOR=2"
+echo "LOG_FILE=${LOG_DIR}/log_3_comm_load_${DEDUP_LOG_SUFFIX}_50iter.log"
+
+torchrun ${DISTRIBUTED_ARGS} pretrain_gpt.py ${MODEL_ARGS} ${TRAINING_ARGS} 2>&1 | tee "${LOG_DIR}/log_3_comm_load_${DEDUP_LOG_SUFFIX}_50iter.log"
 
 echo "Experiment 3 (Comm + Load) completed!"
