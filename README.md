@@ -15,12 +15,12 @@ This directory contains the MoE-infra patch files extracted from the local Megat
 - `examples/glm-4.7-flash/`: GLM test scripts, including H100/B200 variants.
 - `paper/moe_dispatch_optimization.md`: design notes for MoE dispatch optimization.
 
-## GLM-4.7-Flash 8-GPU Result Snapshot
+## GLM-4.7-Flash 8-GPU Results And Commands
 
-| Experiment | Time | Notes |
+| Experiment | Time | Command |
 | --- | --- | --- |
-| `test2` (`load_only`) | `~354-371ms` | Baseline |
-| `test3` (`comm_load`) | `~365-381ms` | 3-5% slower |
+| Test2 (`load_only`) baseline | `~354-371ms` | `bash examples/glm-4.7-flash/test_2_load_only.sh` |
+| Test3 (`comm_load`) optimized params v1 | `~365-381ms` | `bash examples/glm-4.7-flash/test_3_comm_load_params_v1.sh` |
 
 ## Apply To Another Megatron-LM Tree
 
