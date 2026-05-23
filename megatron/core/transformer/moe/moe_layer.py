@@ -148,6 +148,7 @@ class BaseMoELayer(MegatronModule, ABC):
                 dispatch_alpha=self.config.dispatch_alpha,
                 dispatch_beta=self.config.dispatch_beta,
                 comp_coeff=self.config.comp_coeff,
+                enable_cuda_graph=self.config.enable_cuda_graph_router,
             )
         # DD
         self.router: RouterInterface = None
