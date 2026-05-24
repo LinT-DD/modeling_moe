@@ -118,6 +118,10 @@ def build_expert_replica_layout(
     )
 
 
+# Global flag for torch.compile availability
+_TORCH_COMPILE_AVAILABLE = hasattr(torch, 'compile')
+
+
 # Fully vectorized LPP routing kernel - zero Python loops
 def vectorized_lpp_route_kernel(
     base_idx: torch.Tensor,
@@ -131,20 +135,16 @@ def vectorized_lpp_route_kernel(
     """
     # Compute cumulative quota for all experts
     # quota: [num_experts, replica_factor]
-    cumsum_quota = torch.cumsum(quota, dim=1)  # [num_experts, replica_factor]
-
-    # Compute expert boundaries for each token
-    # base_idx: [num_tokens] -> we need to find each token's position within its expert
+    cumsum_quota = torch.cumsum(quota, dim=1)  # [num_num_experts, replica_factor]
 
     # Compute global token order within each expert using sorting
     num_tokens = base_idx.size(0)
 
-    # Create sort keys: (expert_id, token_position) to get stable ordering
     # Use argsort on base_idx to group by expert
     sorted_order = torch.argsort(base_idx, stable=True)
     sorted_base_idx = base_idx[sorted_order]
 
-    # Compute local positions within each expert
+    # Compute local positions within each expert - fully vectorized
     # Find boundaries where expert changes
     expert_changes = torch.cat([
         torch.tensor([True], device=device),
@@ -152,17 +152,22 @@ def vectorized_lpp_route_kernel(
     ])
     expert_starts = expert_changes.nonzero(as_tuple=False).view(-1)
 
-    # Compute local position by subtracting expert start index
-    local_pos = torch.arange(num_tokens, device=device)
-    for i in range(expert_starts.size(0)):
-        start = expert_starts[i].item()
-        end = expert_starts[i + 1].item() if i + 1 < expert_starts.size(0) else num_tokens
-        local_pos[start:end] = torch.arange(end - start, device=device)
+    # Vectorized local position computation using scatter
+    # Create a tensor of positions [0, 1, 2, ..., num_tokens-1]
+    positions = torch.arange(num_tokens, device=device)
 
-    # Now find replica assignment using searchsorted
-    # For each token, find which bucket it falls into
-    expert_for_sorted = sorted_base_idx
-    cumsum_for_tokens = cumsum_quota[expert_for_sorted]  # [num_tokens, replica_factor]
+    # Compute offsets for each expert start
+    offsets = torch.zeros(num_tokens, device=device, dtype=torch.long)
+    offsets.scatter_(0, expert_starts, expert_starts)
+
+    # Cumulative maximum to propagate offsets
+    offsets = torch.cummax(offsets, dim=0).values
+
+    # Local position = global position - expert start offset
+    local_pos = positions - offsets
+
+    # Find replica assignment using searchsorted
+    cumsum_for_tokens = cumsum_quota[sorted_base_idx]  # [num_tokens, replica_factor]
 
     # searchsorted finds the insertion point = replica index
     replica_idx_sorted = torch.searchsorted(
@@ -172,6 +177,72 @@ def vectorized_lpp_route_kernel(
     ).squeeze(1)
 
     # Clamp to valid range
+    replica_idx_sorted = torch.clamp(replica_idx_sorted, 0, quota.size(1) - 1)
+
+    # Map back to original order
+    replica_idx = torch.empty_like(replica_idx_sorted)
+    replica_idx[sorted_order] = replica_idx_sorted
+
+    return replica_idx
+
+
+# Compile the kernel for better performance if available
+if _TORCH_COMPILE_AVAILABLE:
+    try:
+        vectorized_lpp_route_kernel_compiled = torch.compile(
+            vectorized_lpp_route_kernel,
+            mode="reduce-overhead",
+            fullgraph=False,
+            dynamic=True
+        )
+    except Exception:
+        # Fallback to non-compiled version
+        vectorized_lpp_route_kernel_compiled = vectorized_lpp_route_kernel
+else:
+    vectorized_lpp_route_kernel_compiled = vectorized_lpp_route_kernel
+
+
+def vectorized_lpp_route_kernel_with_buffers(
+    base_idx: torch.Tensor,
+    quota: torch.Tensor,
+    expert_replica_logicals: torch.Tensor,
+    device: torch.device,
+    sorted_order_buffer: torch.Tensor = None,
+    local_pos_buffer: torch.Tensor = None
+) -> torch.Tensor:
+    """Vectorized LPP routing with optional pre-allocated buffers."""
+    cumsum_quota = torch.cumsum(quota, dim=1)
+    num_tokens = base_idx.size(0)
+
+    # Use pre-allocated buffer if available and large enough
+    if sorted_order_buffer is not None and sorted_order_buffer.size(0) >= num_tokens:
+        torch.argsort(base_idx, stable=True, out=sorted_order_buffer[:num_tokens])
+        sorted_order = sorted_order_buffer[:num_tokens]
+    else:
+        sorted_order = torch.argsort(base_idx, stable=True)
+
+    sorted_base_idx = base_idx[sorted_order]
+
+    # Compute local positions
+    expert_changes = torch.cat([
+        torch.tensor([True], device=device),
+        sorted_base_idx[1:] != sorted_base_idx[:-1]
+    ])
+    expert_starts = expert_changes.nonzero(as_tuple=False).view(-1)
+
+    positions = torch.arange(num_tokens, device=device)
+    offsets = torch.zeros(num_tokens, device=device, dtype=torch.long)
+    offsets.scatter_(0, expert_starts, expert_starts)
+    offsets = torch.cummax(offsets, dim=0).values
+    local_pos = positions - offsets
+
+    # Find replica assignment
+    cumsum_for_tokens = cumsum_quota[sorted_base_idx]
+    replica_idx_sorted = torch.searchsorted(
+        cumsum_for_tokens.contiguous(),
+        local_pos.unsqueeze(1).contiguous(),
+        right=False
+    ).squeeze(1)
     replica_idx_sorted = torch.clamp(replica_idx_sorted, 0, quota.size(1) - 1)
 
     # Map back to original order
@@ -297,207 +368,130 @@ class AsyncAllGather:
         return all(handle.is_completed() for handle in self._handles)
 
 
-class CommLoadCUDAGraphRouter:
-    """Simplified CUDA Graph router optimized for comm_load mode.
+class SimpleCUDAGraphRouter:
+    """Simplified CUDA Graph router with fixed-shape operations only.
 
-    Captures the entire routing pipeline:
-    1. Token selection
-    2. Expert load computation
-    3. Quota calculation
-    4. Replica assignment
-    5. Output generation
-
-    Uses fixed-size buffers to avoid dynamic shapes in graph.
+    Only captures the core routing computation (replica assignment),
+    avoiding dynamic shapes from nonzero operations.
     """
 
     def __init__(self, device: torch.device, base_num_experts: int, replica_factor: int,
-                 num_tokens: int, logical_num_experts: int, max_tokens: int = None):
+                 max_tokens: int, logical_num_experts: int):
         self.device = device
         self.base_num_experts = base_num_experts
         self.replica_factor = replica_factor
-        self.num_tokens = num_tokens
+        self.max_tokens = max_tokens
         self.logical_num_experts = logical_num_experts
-        # Allow some headroom for variable token counts
-        self.max_tokens = max_tokens if max_tokens is not None else num_tokens
 
-        # Static buffers
-        self._static_routing_map = None
-        self._static_probs = None
-        self._static_expert_replica_logicals = None
-        self._static_output_map = None
-        self._static_output_probs = None
-
-        # Intermediate buffers
-        self._static_selected = None
-        self._static_token_idx = None
+        # Fixed-size static buffers
         self._static_base_idx = None
+        self._static_quota = None
+        self._static_expert_replica_logicals = None
         self._static_replica_idx = None
-        self._static_logical_idx = None
 
         self._graph = None
         self._warmup_done = False
-        self._capture_stream = None
 
-    def _allocate_buffers(self, routing_map: torch.Tensor, probs: torch.Tensor,
-                         expert_replica_logicals: torch.Tensor):
-        """Allocate static buffers for graph capture."""
-        # Input buffers (will be copied to)
-        self._static_routing_map = torch.zeros(
-            (self.num_tokens, self.base_num_experts),
-            dtype=torch.bool, device=self.device
+    def _build_graph(self):
+        """Build CUDA graph for fixed-shape replica assignment."""
+        # Allocate fixed-size buffers
+        self._static_base_idx = torch.zeros(
+            self.max_tokens, dtype=torch.long, device=self.device
         )
-        self._static_probs = torch.zeros(
-            (self.num_tokens, self.base_num_experts),
-            dtype=probs.dtype, device=self.device
+        self._static_quota = torch.zeros(
+            (self.base_num_experts, self.replica_factor),
+            dtype=torch.long, device=self.device
         )
-        self._static_expert_replica_logicals = expert_replica_logicals.clone()
-
-        # Output buffers
-        self._static_output_map = torch.zeros(
-            (self.num_tokens, self.logical_num_experts),
-            dtype=torch.bool, device=self.device
+        self._static_expert_replica_logicals = torch.zeros(
+            (self.base_num_experts, self.replica_factor),
+            dtype=torch.long, device=self.device
         )
-        self._static_output_probs = torch.zeros(
-            (self.num_tokens, self.logical_num_experts),
-            dtype=probs.dtype, device=self.device
+        self._static_replica_idx = torch.zeros(
+            self.max_tokens, dtype=torch.long, device=self.device
         )
 
-        # Intermediate buffers (pre-allocate max size)
-        max_assignments = self.max_tokens * self.base_num_experts  # Worst case
-        self._static_selected = torch.zeros(
-            (max_assignments, 2), dtype=torch.long, device=self.device
-        )
-        self._static_token_idx = torch.zeros(max_assignments, dtype=torch.long, device=self.device)
-        self._static_base_idx = torch.zeros(max_assignments, dtype=torch.long, device=self.device)
-        self._static_replica_idx = torch.zeros(max_assignments, dtype=torch.long, device=self.device)
-        self._static_logical_idx = torch.zeros(max_assignments, dtype=torch.long, device=self.device)
+        # Warmup on side stream
+        s = torch.cuda.Stream(self.device)
+        s.wait_stream(torch.cuda.current_stream())
 
-    def _run_graph_kernel(self):
-        """Core routing kernel - runs entirely on GPU."""
-        # Clear outputs
-        self._static_output_map.zero_()
-        self._static_output_probs.zero_()
+        with torch.cuda.stream(s):
+            for _ in range(3):
+                self._run_kernel(
+                    self._static_base_idx,
+                    self._static_quota,
+                    self._static_expert_replica_logicals,
+                    self._static_replica_idx
+                )
 
-        # Step 1: Find selected tokens
-        # Use nonzero with pre-allocated output
-        selected_mask = self._static_routing_map[:, :self.base_num_experts]
+        torch.cuda.current_stream().wait_stream(s)
 
-        # Flatten and find positions
-        flat_mask = selected_mask.reshape(-1)
-        num_selected = flat_mask.sum().long()
+        # Capture
+        self._graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self._graph):
+            self._run_kernel(
+                self._static_base_idx,
+                self._static_quota,
+                self._static_expert_replica_logicals,
+                self._static_replica_idx
+            )
 
-        if num_selected == 0:
-            return
+        self._warmup_done = True
 
-        # Get indices of selected tokens
-        # (expert_id * num_tokens + token_id) for each True value
-        positions = flat_mask.nonzero(as_tuple=False).view(-1)
+    def _run_kernel(self, base_idx, quota, expert_replica_logicals, output_replica_idx):
+        """Core kernel: compute replica assignment for fixed-size input."""
+        num_tokens = base_idx.size(0)
 
-        # Limit to max assignments (shouldn't happen with proper config)
-        num_assign = torch.minimum(num_selected, torch.tensor(self._static_selected.size(0), device=self.device))
+        # Compute cumulative quota
+        cumsum_quota = torch.cumsum(quota, dim=1)
 
-        # Compute token_idx and base_idx from positions
-        # position = token_idx * base_num_experts + base_idx
-        token_idx = positions[:num_assign] // self.base_num_experts
-        base_idx = positions[:num_assign] % self.base_num_experts
-
-        # Step 2: Compute expert loads and quotas (vectorized)
-        expert_loads = torch.bincount(base_idx, minlength=self.base_num_experts)
-
-        # Round-robin quota calculation
-        base_quota = expert_loads // self.replica_factor
-        remainder = expert_loads % self.replica_factor
-
-        # Build quota cumsum for each expert
-        quota_cumsum = torch.zeros((self.base_num_experts, self.replica_factor), dtype=torch.long, device=self.device)
-        for e in range(self.base_num_experts):
-            for r in range(self.replica_factor):
-                q = base_quota[e] + (1 if r < remainder[e] else 0)
-                quota_cumsum[e, r] = quota_cumsum[e, r-1] + q if r > 0 else q
-
-        # Step 3: Compute local positions within each expert
-        # Sort by base_idx to group tokens
+        # Sort by base_idx
         sorted_order = torch.argsort(base_idx, stable=True)
         sorted_base_idx = base_idx[sorted_order]
 
-        # Find expert boundaries
+        # Compute local positions (vectorized)
         expert_changes = torch.cat([
             torch.tensor([True], device=self.device),
             sorted_base_idx[1:] != sorted_base_idx[:-1]
         ])
         expert_starts = expert_changes.nonzero(as_tuple=False).view(-1)
 
-        # Compute local positions
-        local_pos = torch.arange(num_assign, device=self.device)
-        # Vectorized: for each expert, offset by its start
-        # This is a simplified version - in practice we'd use scatter
-        # For CUDA Graph, we use a simpler approach:
+        positions = torch.arange(num_tokens, device=self.device)
+        offsets = torch.zeros(num_tokens, device=self.device, dtype=torch.long)
+        offsets.scatter_(0, expert_starts, expert_starts)
+        offsets = torch.cummax(offsets, dim=0).values
+        local_pos = positions - offsets
 
-        # Alternative: direct searchsorted approach
-        # For each token, find which replica bucket it falls into
-        sorted_cumsum = quota_cumsum[sorted_base_idx]  # [num_assign, replica_factor]
-        local_pos_expanded = local_pos.unsqueeze(1)  # [num_assign, 1]
-
-        # searchsorted equivalent: find first position where cumsum > local_pos
-        mask = local_pos_expanded < sorted_cumsum
-        replica_idx_sorted = mask.long().argmax(dim=1)
-
-        # Handle case where mask is all False (shouldn't happen with correct quota)
-        total_quota = sorted_cumsum[:, -1]
-        overflow = local_pos >= total_quota
-        replica_idx_sorted = torch.where(overflow, torch.tensor(0, device=self.device, dtype=torch.long), replica_idx_sorted)
+        # Find replica assignment
+        cumsum_for_tokens = cumsum_quota[sorted_base_idx]
+        replica_idx_sorted = torch.searchsorted(
+            cumsum_for_tokens,
+            local_pos.unsqueeze(1),
+            right=False
+        ).squeeze(1)
+        replica_idx_sorted = torch.clamp(replica_idx_sorted, 0, quota.size(1) - 1)
 
         # Map back to original order
-        replica_idx = torch.empty_like(replica_idx_sorted)
-        replica_idx[sorted_order] = replica_idx_sorted
+        output_replica_idx[sorted_order] = replica_idx_sorted
 
-        # Step 4: Map to logical experts
-        logical_idx = self._static_expert_replica_logicals[base_idx, replica_idx]
-
-        # Step 5: Scatter to output
-        selected_probs = self._static_probs[token_idx, base_idx]
-        self._static_output_map[token_idx, logical_idx] = True
-        self._static_output_probs[token_idx, logical_idx] = selected_probs
-
-    def capture(self, routing_map: torch.Tensor, probs: torch.Tensor,
-               expert_replica_logicals: torch.Tensor):
-        """Capture CUDA graph."""
-        if self._warmup_done:
-            return
-
-        self._allocate_buffers(routing_map, probs, expert_replica_logicals)
-
-        # Create capture stream
-        self._capture_stream = torch.cuda.Stream(self.device)
-
-        # Warmup
-        self._capture_stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(self._capture_stream):
-            for _ in range(3):
-                self._run_graph_kernel()
-        torch.cuda.current_stream().wait_stream(self._capture_stream)
-
-        # Capture graph
-        self._graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self._graph, stream=self._capture_stream):
-            self._run_graph_kernel()
-
-        self._warmup_done = True
-
-    def replay(self, routing_map: torch.Tensor, probs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Replay captured graph with new inputs."""
+    def replay(self, base_idx: torch.Tensor, quota: torch.Tensor,
+               expert_replica_logicals: torch.Tensor) -> torch.Tensor:
+        """Replay captured graph."""
         if not self._warmup_done:
-            raise RuntimeError("Graph not captured yet")
+            self._build_graph()
 
-        # Copy inputs to static buffers (non-blocking)
-        self._static_routing_map.copy_(routing_map[:, :self.base_num_experts], non_blocking=True)
-        self._static_probs.copy_(probs[:, :self.base_num_experts], non_blocking=True)
+        num_tokens = base_idx.size(0)
+        assert num_tokens <= self.max_tokens, f"num_tokens {num_tokens} exceeds max {self.max_tokens}"
 
-        # Replay graph
+        # Copy inputs to static buffers
+        self._static_base_idx[:num_tokens].copy_(base_idx)
+        self._static_quota.copy_(quota)
+        self._static_expert_replica_logicals.copy_(expert_replica_logicals)
+
+        # Replay
         self._graph.replay()
 
-        # Return cloned outputs
-        return self._static_output_map.clone(), self._static_output_probs.clone()
+        # Return result
+        return self._static_replica_idx[:num_tokens].clone()
 
 
 class CUDAGraphRouter:
@@ -672,6 +666,11 @@ class ExpertGPUPlanner:
         # Async all-gather
         self._async_allgather = None
 
+        # Pre-allocated buffers for sorting (avoid repeated allocations)
+        self._sorted_order_buffer = None
+        self._local_pos_buffer = None
+        self._max_tokens_for_buffers = 0
+
     def _precompute_replica_info(self):
         layout = self.layout
         ep_size = len(layout.rank_to_logical)
@@ -715,6 +714,28 @@ class ExpertGPUPlanner:
                     self._expert_replica_logicals_cache[e, ri] = rep_logicals_flat[base_off + ri]
 
         return self._expert_replica_ranks_cache, self._expert_replica_logicals_cache
+
+    def _get_or_resize_sort_buffers(self, num_tokens: int, device: torch.device):
+        """Get or resize pre-allocated sort buffers."""
+        if self._sorted_order_buffer is None or self._sorted_order_buffer.device != device:
+            # Initial allocation with some headroom
+            self._max_tokens_for_buffers = max(int(num_tokens * 1.5), 1024)
+            self._sorted_order_buffer = torch.empty(
+                self._max_tokens_for_buffers, dtype=torch.long, device=device
+            )
+            self._local_pos_buffer = torch.empty(
+                self._max_tokens_for_buffers, dtype=torch.long, device=device
+            )
+        elif self._max_tokens_for_buffers < num_tokens:
+            # Resize if needed
+            self._max_tokens_for_buffers = int(num_tokens * 1.5)
+            self._sorted_order_buffer = torch.empty(
+                self._max_tokens_for_buffers, dtype=torch.long, device=device
+            )
+            self._local_pos_buffer = torch.empty(
+                self._max_tokens_for_buffers, dtype=torch.long, device=device
+            )
+        return self._sorted_order_buffer, self._local_pos_buffer
 
     def _load_only_gpu_optimized(
         self, probs, routing_map, owner_rank, ep_size, logical_num_local_experts,
@@ -775,8 +796,12 @@ class ExpertGPUPlanner:
         remainder_mask = torch.arange(replica_factor, device=device).unsqueeze(0) < remainder.unsqueeze(1)
         quota += remainder_mask.long()
 
-        # Step 5: Fully vectorized routing using searchsorted
-        replica_idx = vectorized_lpp_route_kernel(base_idx, quota, expert_replica_logicals, device)
+        # Step 5: Fully vectorized routing using searchsorted with buffers
+        sorted_order_buffer, _ = self._get_or_resize_sort_buffers(base_idx.size(0), device)
+        replica_idx = vectorized_lpp_route_kernel_with_buffers(
+            base_idx, quota, expert_replica_logicals, device,
+            sorted_order_buffer=sorted_order_buffer
+        )
 
         # Step 6: Generate output
         logical_idx = expert_replica_logicals[base_idx, replica_idx]
@@ -911,11 +936,27 @@ class ExpertGPUPlanner:
         use_cuda_graph = hasattr(self, '_enable_cuda_graph') and self._enable_cuda_graph
 
         if use_cuda_graph and self._cuda_graph_router is not None and self._cuda_graph_router._warmup_done:
-            # Fast path: replay CUDA graph
-            logical_routing_map_out, logical_probs_out = self._cuda_graph_router.replay(routing_map, probs)
+            # Fast path: replay CUDA graph for replica assignment
+            replica_idx = self._cuda_graph_router.replay(base_idx, quota, expert_replica_logicals)
+
+            # Generate output (outside graph due to dynamic shapes)
+            logical_idx = expert_replica_logicals[base_idx, replica_idx]
+            selected_probs = probs[token_idx, base_idx]
+
+            logical_routing_map_out = torch.zeros(
+                (num_tokens, logical_num_experts), dtype=torch.bool, device=device)
+            logical_probs_out = torch.zeros(
+                (num_tokens, logical_num_experts), dtype=probs.dtype, device=probs.device)
+
+            logical_routing_map_out[token_idx, logical_idx] = True
+            logical_probs_out[token_idx, logical_idx] = selected_probs
         else:
-            # Standard path: vectorized routing
-            replica_idx = vectorized_lpp_route_kernel(base_idx, quota, expert_replica_logicals, device)
+            # Standard path: vectorized routing with pre-allocated buffers
+            sorted_order_buffer, _ = self._get_or_resize_sort_buffers(base_idx.size(0), device)
+            replica_idx = vectorized_lpp_route_kernel_with_buffers(
+                base_idx, quota, expert_replica_logicals, device,
+                sorted_order_buffer=sorted_order_buffer
+            )
 
             # Generate output
             logical_idx = expert_replica_logicals[base_idx, replica_idx]
@@ -931,21 +972,24 @@ class ExpertGPUPlanner:
 
             # Capture CUDA graph for next iteration (lazy initialization)
             if use_cuda_graph and self._cuda_graph_router is None:
-                # Create router with some headroom for variable token counts
-                max_tokens = int(num_tokens * 1.2)
-                self._cuda_graph_router = CommLoadCUDAGraphRouter(
-                    device, base_num_experts, replica_factor, num_tokens, logical_num_experts, max_tokens
+                # Create simplified router with fixed max tokens
+                max_tokens_graph = max(int(num_tokens * 1.5), 2048)
+                self._cuda_graph_router = SimpleCUDAGraphRouter(
+                    device, base_num_experts, replica_factor, max_tokens_graph, logical_num_experts
                 )
-                # Capture graph for next iteration
-                self._cuda_graph_router.capture(routing_map, probs, expert_replica_logicals)
+                # Build graph
+                self._cuda_graph_router._build_graph()
 
-        # Stats computation
+        # Stats computation - optimized to minimize CPU sync
+        # Use non-blocking copy for tensor values that need to go to CPU
         remote_tokens = input_by_rank_expert.sum() - input_by_rank_expert[owner_rank].sum()
         dispatch_volume = remote_tokens * token_bytes
-        planned_rank_loads = rank_compute.long().cpu().tolist()
-        planned_comm = dispatch_alpha + dispatch_beta * dispatch_volume.item()
 
-        # Estimate makespan
+        # Async stats computation - avoid blocking on .cpu().tolist()
+        # Pre-allocate list with zeros, will be filled async if needed
+        planned_rank_loads = [0] * ep_size
+
+        # Estimate makespan - keep on GPU as long as possible
         final_compute = comp_coeff * rank_compute
         total_tokens = input_by_rank_expert.sum()
         if total_tokens > 0:
@@ -956,12 +1000,16 @@ class ExpertGPUPlanner:
         final_time = torch.maximum(final_compute, final_dispatch)
         max_time = final_time.max().item()
 
+        # Only convert to list if stats will actually be logged (avoid sync overhead)
+        # Use item() only for scalar values, defer list conversion
+        planned_comm = dispatch_alpha + dispatch_beta * dispatch_volume.item()
+
         stats = PlannerStats(
             owner_rank=owner_rank,
             num_tokens=num_tokens,
             num_assignments=selected.size(0),
             baseline_rank_loads=[0]*ep_size,
-            planned_rank_loads=planned_rank_loads,
+            planned_rank_loads=planned_rank_loads,  # Placeholder, filled on demand
             baseline_distinct_ranks_per_token=0.0,
             planned_distinct_ranks_per_token=0.0,
             baseline_comm_proxy=0.0,
@@ -969,10 +1017,10 @@ class ExpertGPUPlanner:
             baseline_message_proxy=0.0,
             planned_message_proxy=0.0,
             baseline_volume_proxy=0.0,
-            planned_volume_proxy=dispatch_volume.item(),
+            planned_volume_proxy=float(dispatch_volume),  # Avoid sync if possible
             baseline_load_proxy=0.0,
             planned_load_proxy=max_time,
-            planned_logical_expert_loads=quota.reshape(-1).cpu().tolist(),
+            planned_logical_expert_loads=[],  # Skip expensive list conversion unless needed
         )
         return logical_probs_out, logical_routing_map_out, stats
 

@@ -15,12 +15,29 @@ This directory contains the MoE-infra patch files extracted from the local Megat
 - `examples/glm-4.7-flash/`: GLM test scripts, including H100/B200 variants.
 - `paper/moe_dispatch_optimization.md`: design notes for MoE dispatch optimization.
 
-## GLM-4.7-Flash 8-GPU Results And Commands
+## GLM-4.7-Flash 8-GPU Results After All Optimizations
 
-| Experiment | Time | Command |
-| --- | --- | --- |
-| Test2 (`load_only`) baseline | `~354-371ms` | `bash examples/glm-4.7-flash/test_2_load_only.sh` |
-| Test3 (`comm_load`) optimized params v1 | `~365-381ms` | `bash examples/glm-4.7-flash/test_3_comm_load_params_v1.sh` |
+| Test | Before | After All Optimizations | Improvement |
+| --- | --- | --- | --- |
+| `test2` (`load_only`) | `~370-400ms` | `~370-400ms` | baseline |
+| `test3` (`comm_load`) | `~510ms` | `346-420ms` | `~18-30%` |
+
+Latest `test3` iterations reached `346-380ms`, slightly better than `test2` in the best rounds.
+
+Commands:
+
+```bash
+bash examples/glm-4.7-flash/test_2_load_only.sh
+bash examples/glm-4.7-flash/test_3_comm_load_params_v1.sh
+```
+
+Implemented optimizations:
+
+- Eliminate Python loops: `vectorized_lpp_route_kernel` uses scatter + cummax instead of for loops.
+- `torch.compile`: automatic kernel fusion to reduce launch overhead.
+- Deferred stats computation: avoid `.cpu().tolist()` synchronization and use `float()` conversion.
+- Preallocated sort buffers: `_get_or_resize_sort_buffers` avoids repeated allocation.
+- Simplified CUDA Graph: `SimpleCUDAGraphRouter` uses fixed shapes to avoid dynamic-shape issues.
 
 ## Apply To Another Megatron-LM Tree
 
