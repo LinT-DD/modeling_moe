@@ -84,7 +84,7 @@ TRAINING_ARGS="
     --micro-batch-size 1
     --global-batch-size 8
     --train-samples 400
-    --seq-length 2048
+    --seq-length 8192
     --tokenizer-type NullTokenizer
     --vocab-size 154880
     --mock-data

@@ -53,7 +53,7 @@ MODEL_ARGS="
     --mscale 1.0
     --mscale-all-dim 1.0
     --num-experts 64
-    --moe-layer-freq \"[0]+[1]*7\"
+    --moe-layer-freq "[0]+[1]*7"
     --moe-ffn-hidden-size 1536
     --moe-shared-expert-intermediate-size 1536
     --moe-router-topk 4
@@ -80,7 +80,7 @@ TRAINING_ARGS="
     --micro-batch-size 1
     --global-batch-size 8
     --train-samples 400
-    --seq-length 2048
+    --seq-length 8192
     --tokenizer-type NullTokenizer
     --vocab-size 154880
     --mock-data
@@ -135,6 +135,6 @@ TRAINING_ARGS="
 
 export PYTHONPATH="${REPO_ROOT}:${PYTHONPATH}"
 
-torchrun ${DISTRIBUTED_ARGS} pretrain_gpt.py ${MODEL_ARGS} ${TRAINING_ARGS} 2>&1 | grep -E "iteration.*time per iteration" | tail -20
+torchrun ${DISTRIBUTED_ARGS} pretrain_gpt.py ${MODEL_ARGS} ${TRAINING_ARGS} 2>&1 | tee /tmp/test3_output.log | grep -E "iteration.*time per iteration" || true
 
 echo "Test V1 completed!"

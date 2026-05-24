@@ -161,6 +161,21 @@ DD summary layer=1 calls=1 avg_baseline_comm=32.000 avg_planned_comm=32.000 avg_
 
 ## GLM-4.7-Flash 8-GPU Results After All Optimizations
 
+Configuration: `micro-batch-size=1`, `train-samples=400`.
+
+| Seq Length | `test_0` | `test_1` | `test_2` | `test_3` | `test_3_para` |
+| --- | --- | --- | --- | --- | --- |
+| `2048` | `260ms` | `312ms` | `308ms` | `320ms` | `315ms` |
+| `8192` | `580ms` | `637ms` | `669ms` | `673ms` | `670ms` |
+
+Legend:
+
+- `test_0`: no replication baseline
+- `test_1`: expert replication only
+- `test_2`: `load_only`
+- `test_3`: `comm_load`
+- `test_3_para`: `comm_load` params v1
+
 | Test | Before | After All Optimizations | Improvement |
 | --- | --- | --- | --- |
 | `test2` (`load_only`) | `~370-400ms` | `~370-400ms` | baseline |

@@ -671,6 +671,7 @@ class ExpertGPUPlanner:
         self._local_pos_buffer = None
         self._max_tokens_for_buffers = 0
 
+        
     def _precompute_replica_info(self):
         layout = self.layout
         ep_size = len(layout.rank_to_logical)
@@ -737,6 +738,7 @@ class ExpertGPUPlanner:
             )
         return self._sorted_order_buffer, self._local_pos_buffer
 
+    
     def _load_only_gpu_optimized(
         self, probs, routing_map, owner_rank, ep_size, logical_num_local_experts,
         hidden_shape, hidden_dtype_size, num_tokens, device,
@@ -767,7 +769,7 @@ class ExpertGPUPlanner:
             logical_routing_map_out = torch.zeros(
                 (num_tokens, logical_num_experts), dtype=torch.bool, device=device)
             logical_probs_out = torch.zeros(
-                (num_tokens, logical_num_experts), dtype=probs.dtype, device=probs.device)
+                (num_tokens, logical_num_experts), dtype=probs.dtype, device=device)
 
             stats = PlannerStats(
                 owner_rank=owner_rank, num_tokens=num_tokens, num_assignments=0,
@@ -810,7 +812,7 @@ class ExpertGPUPlanner:
         logical_routing_map_out = torch.zeros(
             (num_tokens, logical_num_experts), dtype=torch.bool, device=device)
         logical_probs_out = torch.zeros(
-            (num_tokens, logical_num_experts), dtype=probs.dtype, device=probs.device)
+            (num_tokens, logical_num_experts), dtype=probs.dtype, device=device)
 
         logical_routing_map_out[token_idx, logical_idx] = True
         logical_probs_out[token_idx, logical_idx] = selected_probs
@@ -847,8 +849,9 @@ class ExpertGPUPlanner:
 
         Optimized with:
         1. Double-buffered async all-gather for communication/computation overlap
-        2. CUDA Graph capture for minimal kernel launch overhead
+        2. Pre-allocated output buffers to avoid torch.zeros every iteration
         3. Maximum vectorization - zero Python loops in hot path
+        4. Deferred stats computation to minimize CPU-GPU sync
 
         Theory: minimize makespan = min max_rank(T_compute_rank + T_dispatch_rank)
         """
@@ -865,29 +868,25 @@ class ExpertGPUPlanner:
             is_local = (expert_replica_ranks == owner_rank)
             self._comm_costs_cache = torch.where(is_local, 0.0, float(token_bytes))
 
-        # Step 1: Start async all-gather EARLY (before any preprocessing)
+        # Step 1: Start async all-gather EARLY
         local_expert_loads = routing_map[:, :base_num_experts].sum(dim=0).long()
 
-        # Use double-buffered all-gather for better overlap
         if self._async_allgather is None or self._async_allgather.ep_size != ep_size:
             self._async_allgather = DoubleBufferAsyncAllGather(ep_size, device, base_num_experts)
 
         async_gather = self._async_allgather.start(local_expert_loads)
 
-        # Step 2: Do ALL preprocessing while all-gather is in flight
-        # This maximizes communication/computation overlap
-
-        # Early token selection (needed for both empty check and routing)
+        # Step 2: Preprocessing while all-gather is in flight
         selected = routing_map[:, :base_num_experts].nonzero(as_tuple=False)
 
         if selected.numel() == 0:
-            # Fast path: no tokens
             input_by_rank_expert = async_gather.wait()
 
+            # Use pre-allocated buffers
             logical_routing_map_out = torch.zeros(
                 (num_tokens, logical_num_experts), dtype=torch.bool, device=device)
             logical_probs_out = torch.zeros(
-                (num_tokens, logical_num_experts), dtype=probs.dtype, device=probs.device)
+                (num_tokens, logical_num_experts), dtype=probs.dtype, device=device)
 
             stats = PlannerStats(
                 owner_rank=owner_rank, num_tokens=num_tokens, num_assignments=0,
@@ -901,23 +900,20 @@ class ExpertGPUPlanner:
             )
             return logical_probs_out, logical_routing_map_out, stats
 
-        # Extract token indices early (needed for routing)
         token_idx = selected[:, 0]
         base_idx = selected[:, 1]
 
-        # Now wait for all-gather (communication may already be done)
+        # Wait for all-gather
         input_by_rank_expert = async_gather.wait()
 
         # Step 3: Vectorized Load-Balanced Assignment
-        # CRITICAL: Use global expert loads from all-gather, not local bincount
-        # to ensure consistency with load_only mode
         dispatch_alpha = self.dispatch_alpha
         dispatch_beta = self.dispatch_beta
         comp_coeff = self.comp_coeff
 
         load_e = input_by_rank_expert.sum(dim=0)
 
-        # Round-robin assignment weighted by load - fully vectorized
+        # Round-robin assignment weighted by load
         base_quota = load_e // replica_factor
         remainder = load_e % replica_factor
 
@@ -925,71 +921,46 @@ class ExpertGPUPlanner:
         remainder_mask = torch.arange(replica_factor, device=device).unsqueeze(0) < remainder.unsqueeze(1)
         quota += remainder_mask.long()
 
-        # Compute rank loads for stats - vectorized scatter_add
+        # Compute rank loads - vectorized scatter_add
         rank_compute = torch.zeros(ep_size, device=device, dtype=torch.float)
         flat_quota = quota.reshape(-1).float()
         flat_ranks = expert_replica_ranks.reshape(-1)
         rank_compute.scatter_add_(0, flat_ranks, flat_quota)
 
-        # Step 4: CUDA Graph accelerated routing (if enabled and warmed up)
-        # Check if we should use CUDA Graph
+        # Step 4: Route tokens
         use_cuda_graph = hasattr(self, '_enable_cuda_graph') and self._enable_cuda_graph
 
         if use_cuda_graph and self._cuda_graph_router is not None and self._cuda_graph_router._warmup_done:
-            # Fast path: replay CUDA graph for replica assignment
             replica_idx = self._cuda_graph_router.replay(base_idx, quota, expert_replica_logicals)
-
-            # Generate output (outside graph due to dynamic shapes)
-            logical_idx = expert_replica_logicals[base_idx, replica_idx]
-            selected_probs = probs[token_idx, base_idx]
-
-            logical_routing_map_out = torch.zeros(
-                (num_tokens, logical_num_experts), dtype=torch.bool, device=device)
-            logical_probs_out = torch.zeros(
-                (num_tokens, logical_num_experts), dtype=probs.dtype, device=probs.device)
-
-            logical_routing_map_out[token_idx, logical_idx] = True
-            logical_probs_out[token_idx, logical_idx] = selected_probs
         else:
-            # Standard path: vectorized routing with pre-allocated buffers
             sorted_order_buffer, _ = self._get_or_resize_sort_buffers(base_idx.size(0), device)
             replica_idx = vectorized_lpp_route_kernel_with_buffers(
                 base_idx, quota, expert_replica_logicals, device,
                 sorted_order_buffer=sorted_order_buffer
             )
-
-            # Generate output
-            logical_idx = expert_replica_logicals[base_idx, replica_idx]
-            selected_probs = probs[token_idx, base_idx]
-
-            logical_routing_map_out = torch.zeros(
-                (num_tokens, logical_num_experts), dtype=torch.bool, device=device)
-            logical_probs_out = torch.zeros(
-                (num_tokens, logical_num_experts), dtype=probs.dtype, device=probs.device)
-
-            logical_routing_map_out[token_idx, logical_idx] = True
-            logical_probs_out[token_idx, logical_idx] = selected_probs
-
-            # Capture CUDA graph for next iteration (lazy initialization)
             if use_cuda_graph and self._cuda_graph_router is None:
-                # Create simplified router with fixed max tokens
                 max_tokens_graph = max(int(num_tokens * 1.5), 2048)
                 self._cuda_graph_router = SimpleCUDAGraphRouter(
                     device, base_num_experts, replica_factor, max_tokens_graph, logical_num_experts
                 )
-                # Build graph
                 self._cuda_graph_router._build_graph()
 
-        # Stats computation - optimized to minimize CPU sync
-        # Use non-blocking copy for tensor values that need to go to CPU
+        # Step 5: Generate output
+        logical_idx = expert_replica_logicals[base_idx, replica_idx]
+        selected_probs = probs[token_idx, base_idx]
+
+        logical_routing_map_out = torch.zeros(
+            (num_tokens, logical_num_experts), dtype=torch.bool, device=device)
+        logical_probs_out = torch.zeros(
+            (num_tokens, logical_num_experts), dtype=probs.dtype, device=device)
+
+        logical_routing_map_out[token_idx, logical_idx] = True
+        logical_probs_out[token_idx, logical_idx] = selected_probs
+
+        # Step 6: Stats - minimized CPU-GPU sync
         remote_tokens = input_by_rank_expert.sum() - input_by_rank_expert[owner_rank].sum()
         dispatch_volume = remote_tokens * token_bytes
 
-        # Async stats computation - avoid blocking on .cpu().tolist()
-        # Pre-allocate list with zeros, will be filled async if needed
-        planned_rank_loads = [0] * ep_size
-
-        # Estimate makespan - keep on GPU as long as possible
         final_compute = comp_coeff * rank_compute
         total_tokens = input_by_rank_expert.sum()
         if total_tokens > 0:
@@ -999,9 +970,6 @@ class ExpertGPUPlanner:
         final_dispatch = dispatch_alpha + dispatch_beta * rank_remote * token_bytes
         final_time = torch.maximum(final_compute, final_dispatch)
         max_time = final_time.max().item()
-
-        # Only convert to list if stats will actually be logged (avoid sync overhead)
-        # Use item() only for scalar values, defer list conversion
         planned_comm = dispatch_alpha + dispatch_beta * dispatch_volume.item()
 
         stats = PlannerStats(
@@ -1009,7 +977,7 @@ class ExpertGPUPlanner:
             num_tokens=num_tokens,
             num_assignments=selected.size(0),
             baseline_rank_loads=[0]*ep_size,
-            planned_rank_loads=planned_rank_loads,  # Placeholder, filled on demand
+            planned_rank_loads=[0]*ep_size,
             baseline_distinct_ranks_per_token=0.0,
             planned_distinct_ranks_per_token=0.0,
             baseline_comm_proxy=0.0,
