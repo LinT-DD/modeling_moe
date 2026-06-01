@@ -1,5 +1,7 @@
 # modeling_moe v0.1.3
 
+这一版本的不同是 `test_2_load_only` 使用原论文的方法和求解器。
+
 本发布包含相对官方 Megatron-LM 不同的文件，不包含完整 Megatron-LM 源码。
 
 ## 文件说明
